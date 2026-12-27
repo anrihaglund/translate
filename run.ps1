@@ -51,7 +51,9 @@ if (-not (Test-Python $venvPython)) {
     }
     Write-Host 'Creating the virtual environment...'
     if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
-    $exe, $prefix = $python
+    $exe = $python[0]
+    # Must stay an array: splatting the string '-3' would pass "-" and "3".
+    $prefix = @($python | Select-Object -Skip 1)
     & $exe @prefix -m venv $venv
     if ($LASTEXITCODE -ne 0) { Stop-Setup 'Could not create the virtual environment.' }
 }
