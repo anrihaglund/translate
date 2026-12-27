@@ -1,7 +1,7 @@
 """Headless Google Translate exposed as an OpenAI-compatible API (for Koharu).
 
-Run:       python googletranslate.py
-Diagnose:  python googletranslate.py --diagnose      (use when translations stop working)
+Run:       run.bat                 (installs/updates what is needed, then starts)
+Diagnose:  run.bat --diagnose      (use when translations stop working)
 Base URL for clients: http://127.0.0.1:1337/v1      Model name: Google Translate (Japanese -> English)
 
 Env vars (all optional):
@@ -47,7 +47,7 @@ USER_AGENT = (
 # SELECTORS - the only part that breaks when Google changes its page.
 # They are tried in order; the first one that yields text wins.
 # Override/prepend your own with the GT_RESULT_SELECTOR environment variable
-# (find one with:  python googletranslate.py --diagnose ).
+# (find one with:  run.bat --diagnose ).
 # ---------------------------------------------------------------------------
 BUILTIN_RESULT_SELECTORS = [
     "span[data-phrase-index]",
@@ -233,7 +233,7 @@ async def translate_chunk(text: str) -> str:
             status_code=504,
             detail=(
                 "No translation found on the page. Google probably changed its layout: "
-                "run 'python translate_server.py --diagnose' and set GT_RESULT_SELECTOR."
+                "run 'run.bat --diagnose' and set GT_RESULT_SELECTOR."
             ),
         )
     except PlaywrightError as exc:
@@ -500,7 +500,7 @@ async def run_diagnose() -> None:
         "  - an attribute like [data-foo]   ->  span[data-foo]   (attributes are the most stable)\n"
         "  - classes like div.abc.def       ->  div.abc.def or just .abc\n"
         "Then restart the server with it, e.g. in PowerShell:\n"
-        "  $env:GT_RESULT_SELECTOR='span.NEWCLASS'; python translate_server.py\n"
+        "  $env:GT_RESULT_SELECTOR='span.NEWCLASS'; .\\run.bat\n"
         "To make it permanent, add it at the top of BUILTIN_RESULT_SELECTORS in this file."
     )
 

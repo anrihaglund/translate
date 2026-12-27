@@ -1,10 +1,16 @@
-### Building
+# translate
 
-```bash
-python -m venv venv
-venv\Scripts\Activate.ps1
-pip install fastapi uvicorn playwright pydantic
-playwright install chromium
+Headless Google Translate (Japanese to English) behind an OpenAI-compatible API, for Koharu.
 
-python googletranslate.py
-```
+## Run (Windows)
+
+Double-click `run.bat`, or run `.\run.bat` in PowerShell.
+
+Every start it installs whatever is missing and updates what is outdated: Python (only if there is no 3.11 or later), a virtual environment in `.venv`, the packages in `requirements.txt` and Playwright's headless Chromium. If it is all current, it goes straight to the server. An existing Python is never upgraded.
+
+- Base URL: `http://127.0.0.1:1337/v1`
+- Model: `Google Translate`
+
+## When translations stop working
+
+Run `.\run.bat --diagnose` and follow its output. Settings are environment variables, listed at the top of `googletranslate.py`.
