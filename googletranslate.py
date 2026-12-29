@@ -5,7 +5,9 @@ Diagnose:  run.bat --diagnose      (use when translations stop working)
 Base URL for clients: http://127.0.0.1:1337/v1      Model name: Google Translate (Japanese -> English)
 
 Env vars (all optional):
-  GT_HOST (127.0.0.1)   GT_PORT (1337)   GT_CONCURRENCY (3)   GT_DEBUG (0/1)
+  GT_HOST (127.0.0.1)   GT_PORT (1337)   GT_CONCURRENCY (2)   GT_DEBUG (0/1)
+  GT_MIN_INTERVAL (1.0)  seconds between page loads; raise it if Google keeps blocking you
+  GT_MAX_WAIT (90)       longest a request waits out a block before failing with 429
   GT_RESULT_SELECTOR    CSS selector for the translated text; tried BEFORE the built-in ones
   GT_MOBILE_SELECTOR    CSS selector for the fallback mobile page's result box
 """
@@ -16,8 +18,9 @@ import os
 import sys
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
@@ -28,8 +31,17 @@ from pydantic import BaseModel, ConfigDict
 
 HOST = os.getenv("GT_HOST", "127.0.0.1")
 PORT = int(os.getenv("GT_PORT", "1337"))
-MAX_CONCURRENCY = int(os.getenv("GT_CONCURRENCY", "3"))
+MAX_CONCURRENCY = int(os.getenv("GT_CONCURRENCY", "2"))
 DEBUG = os.getenv("GT_DEBUG", "0") == "1"
+MIN_INTERVAL = float(os.getenv("GT_MIN_INTERVAL", "1.0"))
+MAX_WAIT = float(os.getenv("GT_MAX_WAIT", "90"))
+
+COOLDOWN_FIRST = 60.0  # doubles on every repeated block ...
+COOLDOWN_MAX = 900.0  # ... up to this
+ATTEMPTS = 3
+ATTEMPT_TIMEOUT = 70.0  # a hung browser is restarted after this
+RECYCLE_AFTER = 200  # page loads before starting over with a fresh browser
+CACHE_SIZE = 5000
 
 MODEL_NAME = "Google Translate"
 SOURCE_LANG = "ja"
@@ -88,8 +100,117 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int | None = None
 
 
-state: dict = {}
 semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
+
+
+class Blocked(HTTPException):
+    """Google is refusing requests (HTTP 429 / CAPTCHA)."""
+
+    def __init__(self, retry_after: float):
+        seconds = max(1, int(retry_after + 0.999))
+        super().__init__(
+            status_code=429,
+            detail=f"Google is rate limiting this computer. Try again in {seconds} seconds.",
+            headers={"Retry-After": str(seconds)},
+        )
+
+
+class Throttle:
+    """Spaces out page loads, and pauses all of them after a block."""
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.next_start = 0.0
+        self.blocked_until = 0.0
+        self.strikes = 0
+
+    def remaining(self) -> float:
+        return max(0.0, self.blocked_until - time.monotonic())
+
+    async def wait_turn(self, deadline: float) -> float:
+        """Wait until a page may be loaded; return the start time."""
+        while True:
+            if self.remaining() and self.blocked_until > deadline:
+                raise Blocked(self.remaining())
+            async with self.lock:
+                now = time.monotonic()
+                start = max(self.next_start, self.blocked_until)
+                if start <= now:
+                    self.next_start = now + MIN_INTERVAL
+                    return now
+            await asyncio.sleep(min(start - now, 1.0))
+
+    def block(self) -> None:
+        if self.remaining():  # another request already reported this block
+            return
+        cooldown = min(COOLDOWN_FIRST * 2**self.strikes, COOLDOWN_MAX)
+        self.strikes += 1
+        self.blocked_until = time.monotonic() + cooldown
+        log.warning("Google blocked us. Pausing all translation for %.0f seconds.", cooldown)
+
+    def success(self, started: float) -> None:
+        # A page that was already loading when the block began proves nothing.
+        if started >= self.blocked_until:
+            self.strikes = 0
+
+
+class Browser:
+    """Owns Chromium: starts it on demand and replaces it when dead or worn out."""
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.playwright = self.browser = self.context = None
+        self.active = self.uses = 0
+        self.stale = False
+
+    async def new_page(self):
+        async with self.lock:
+            dead = self.browser is None or not self.browser.is_connected()
+            worn = self.active == 0 and (self.stale or self.uses >= RECYCLE_AFTER)
+            if dead or worn:
+                await self._close()
+                await self._start()
+            page = await self.context.new_page()
+            self.active += 1
+            self.uses += 1
+            return page
+
+    async def release(self, page) -> None:
+        self.active -= 1
+        await close_quietly(page.close())
+
+    async def restart(self) -> None:
+        async with self.lock:
+            await self._close()
+
+    async def _start(self) -> None:
+        self.playwright = await async_playwright().start()
+        self.browser = await self.playwright.chromium.launch(headless=True)
+        # One shared context: consent cookies persist and requests skip context startup cost.
+        self.context = await self.browser.new_context(locale="en-US", user_agent=USER_AGENT)
+        self.uses, self.stale = 0, False
+
+    async def _close(self) -> None:
+        # One at a time and time-limited: any of these may already be dead or hung.
+        if self.context:
+            await close_quietly(self.context.close())
+        if self.browser:
+            await close_quietly(self.browser.close())
+        if self.playwright:
+            await close_quietly(self.playwright.stop())
+        self.playwright = self.browser = self.context = None
+
+
+throttle = Throttle()
+chromium = Browser()
+cache: OrderedDict[str, str] = OrderedDict()
+
+
+def is_block(response) -> bool:
+    url = urlsplit(response.url)
+    host = url.hostname or ""
+    google = host == "google.com" or host.endswith(".google.com")
+    return google and (url.path.startswith("/sorry/") or response.status == 429)
 
 
 def extract_latest_user_text(messages: list[ChatMessage]) -> str:
@@ -166,14 +287,14 @@ EXTRACT_JS = """(selectors) => {
 }"""
 
 
-async def scrape_main_page(page) -> str:
+async def scrape_main_page(page, blocked: list) -> str:
     """Poll the normal Google Translate page until the result stops changing."""
     selectors = result_selectors()
     previous = ""
     stable_ticks = 0
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 15.0
-    while loop.time() < deadline:
+    while loop.time() < deadline and not blocked:
         current = await page.evaluate(EXTRACT_JS, selectors)
         if current and current == previous:
             stable_ticks += 1
@@ -202,63 +323,94 @@ async def scrape_mobile_page(page, text: str) -> str:
 
 
 async def translate_chunk(text: str) -> str:
-    context = state.get("context")
-    if context is None:
-        raise HTTPException(status_code=503, detail="Browser is not initialized.")
-
+    """One attempt at translating one chunk in a new page."""
     url = (
         f"https://translate.google.com/?sl={SOURCE_LANG}&tl={TARGET_LANG}"
         f"&text={quote(text, safe='')}&op=translate"
     )
-    page = await context.new_page()
+    page = await chromium.new_page()
+    blocked: list = []  # filled by any refused request, including background ones
+
+    def watch(response) -> None:
+        if is_block(response):
+            blocked.append(response.url)
+
+    def check_block() -> None:
+        if blocked or "/sorry/" in page.url:
+            throttle.block()
+            chromium.stale = True  # drop the cookies once nothing is using them
+            raise Blocked(throttle.remaining())
+
     try:
+        page.on("response", watch)
         await page.goto(url, wait_until="domcontentloaded", timeout=25000)
         await dismiss_consent_if_present(page)
-        if "/sorry/" in page.url:
-            raise HTTPException(
-                status_code=429,
-                detail="Google is asking for a CAPTCHA (rate limited). Slow down or retry later.",
-            )
+        check_block()
 
-        result = await scrape_main_page(page)
+        result = await scrape_main_page(page, blocked)
+        check_block()
         if result:
             return result
 
         log.warning("Main page selectors found nothing; trying the mobile page fallback.")
         result = await scrape_mobile_page(page, text)
+        check_block()
         if result:
             return result
 
         raise HTTPException(
             status_code=504,
             detail=(
-                "No translation found on the page. Google probably changed its layout: "
-                "run 'run.bat --diagnose' and set GT_RESULT_SELECTOR."
+                "No translation found on the page. If this happens for every text, Google "
+                "probably changed its layout: run 'run.bat --diagnose'."
             ),
         )
     except PlaywrightError as exc:
+        check_block()
         raise HTTPException(status_code=502, detail=f"Browser error: {exc}") from exc
     finally:
-        await page.close()
+        await chromium.release(page)
 
 
-async def translate_with_retry(text: str) -> str:
-    for attempt in range(2):
-        try:
-            return await translate_chunk(text)
-        except HTTPException as exc:
-            if exc.status_code in (502, 504) and attempt == 0:
-                log.warning("Retrying after: %s", exc.detail)
-                await asyncio.sleep(0.5)
-                continue
-            raise
-    raise HTTPException(status_code=500, detail="Unreachable")  # pragma: no cover
+async def translate_with_retry(text: str, deadline: float) -> str:
+    if text in cache:
+        cache.move_to_end(text)
+        return cache[text]
+
+    failures = 0
+    while True:
+        async with semaphore:
+            started = await throttle.wait_turn(deadline)
+            try:
+                result = await asyncio.wait_for(translate_chunk(text), ATTEMPT_TIMEOUT)
+            except Blocked:
+                continue  # wait_turn() sits out the cooldown, or gives up
+            except HTTPException as exc:
+                error = exc
+            except asyncio.TimeoutError:
+                await chromium.restart()
+                error = HTTPException(504, "The browser stopped responding.")
+            except Exception as exc:  # e.g. Chromium died or could not be started
+                await chromium.restart()
+                error = HTTPException(502, f"Browser error: {exc}")
+            else:
+                throttle.success(started)
+                cache[text] = result
+                if len(cache) > CACHE_SIZE:
+                    cache.popitem(last=False)
+                return result
+
+        failures += 1
+        if failures >= ATTEMPTS:
+            raise error
+        log.warning("Retrying after: %s", error.detail)
+        await asyncio.sleep(failures)
 
 
-async def translate_in_browser(text: str) -> str:
-    async with semaphore:
-        results = [await translate_with_retry(chunk) for chunk in split_text(text)]
-    return "\n".join(results)
+async def translate_in_browser(text: str, deadline: float | None = None) -> str:
+    if deadline is None:
+        deadline = time.monotonic() + MAX_WAIT
+    return "\n".join([await translate_with_retry(chunk, deadline) for chunk in split_text(text)])
 
 
 def parse_segments_payload(text: str) -> dict | None:
@@ -279,7 +431,20 @@ async def translate_segments(payload: dict) -> str:
     """Translate each segment separately; reply as {"translations":[{"id":..,"text":..}]}."""
     segments = payload["segments"]
     unique = list(dict.fromkeys(str(x["text"]) for x in segments if str(x["text"]).strip()))
-    results = await asyncio.gather(*(translate_in_browser(t) for t in unique), return_exceptions=True)
+    deadline = time.monotonic() + MAX_WAIT  # shared by the whole request
+    tasks = [asyncio.create_task(translate_in_browser(t, deadline)) for t in unique]
+    try:
+        for done in asyncio.as_completed(tasks):
+            try:
+                await done
+            except Blocked:
+                raise  # fail loudly; finished segments are cached for the next try
+            except Exception:  # noqa: BLE001 - reported per segment below
+                pass
+    finally:
+        for task in tasks:
+            task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
     mapping: dict[str, str] = {}
     errors = []
     for src, res in zip(unique, results):
@@ -309,25 +474,13 @@ async def close_quietly(awaitable, timeout: float = 2.0) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Started manually (not via "async with") so shutdown can be time-limited: on Windows,
-    # Ctrl+C also kills the Playwright driver and Chromium, and waiting politely on them hangs.
-    p = await async_playwright().start()
-    browser = await p.chromium.launch(headless=True)
-    # One shared context: consent cookies persist and requests skip context startup cost.
-    context = await browser.new_context(locale="en-US", user_agent=USER_AGENT)
-    state["browser"] = browser
-    state["context"] = context
+    # Start the browser now so that a broken installation shows up immediately.
+    await chromium.release(await chromium.new_page())
     try:
         yield
     finally:
-        state.clear()
-
-        async def shutdown() -> None:
-            await context.close()
-            await browser.close()
-            await p.stop()
-
-        await close_quietly(shutdown(), timeout=1.5)
+        # Time-limited: on Windows, Ctrl+C also kills the Playwright driver and Chromium.
+        await close_quietly(chromium.restart(), timeout=1.5)
 
 
 app = FastAPI(title="Headless Google Translate OpenAI Shim", lifespan=lifespan)
@@ -335,7 +488,8 @@ app = FastAPI(title="Headless Google Translate OpenAI Shim", lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    return {"status": "ok" if state.get("context") else "starting"}
+    wait = int(throttle.remaining())
+    return {"status": "rate_limited" if wait else "ok", "retry_after": wait}
 
 
 @app.get("/v1/models")

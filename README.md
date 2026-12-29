@@ -14,3 +14,7 @@ Every start it installs whatever is missing and updates what is outdated: Python
 ## When translations stop working
 
 Run `.\run.bat --diagnose` and follow its output. Settings are environment variables, listed at the top of `googletranslate.py`.
+
+## Rate limits
+
+After heavy use Google may block your computer for a while. The server then pauses, retries by itself, and answers 429 with the time left if the wait is too long. Restarting is not needed. If it happens often, set `GT_MIN_INTERVAL` to 2 or more.
