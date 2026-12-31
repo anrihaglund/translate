@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -49,6 +50,11 @@ TARGET_LANG = "en"
 
 # Max URL-encoded length of the text per request (Google rejects very long URLs).
 MAX_ENCODED_CHUNK = 6000
+
+SENTENCE_END = "。．！？!?‼⁉…‥♪♡♥"
+CLOSERS = "」』）)】"
+# A sentence with its end marks and closing brackets, or a last one without any.
+SENTENCE = re.compile(f"[^{SENTENCE_END}]*[{SENTENCE_END}]+[{CLOSERS}]*|[^{SENTENCE_END}]+")
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -123,6 +129,7 @@ class Throttle:
         self.next_start = 0.0
         self.blocked_until = 0.0
         self.strikes = 0
+        self.mobile_refused_until = 0.0  # the fallback page alone, see try_mobile_page()
 
     def remaining(self) -> float:
         return max(0.0, self.blocked_until - time.monotonic())
@@ -191,14 +198,20 @@ class Browser:
         self.uses, self.stale = 0, False
 
     async def _close(self) -> None:
-        # One at a time and time-limited: any of these may already be dead or hung.
-        if self.context:
-            await close_quietly(self.context.close())
-        if self.browser:
-            await close_quietly(self.browser.close())
-        if self.playwright:
-            await close_quietly(self.playwright.stop())
+        context, browser, playwright = self.context, self.browser, self.playwright
         self.playwright = self.browser = self.context = None
+
+        async def shut_down() -> None:
+            # One at a time and time-limited: any of these may already be dead or hung.
+            if context:
+                await close_quietly(context.close())
+            if browser:
+                await close_quietly(browser.close())
+            if playwright:
+                await close_quietly(playwright.stop())
+
+        # A cancelled caller must not leave half of the browser running.
+        await asyncio.shield(shut_down())
 
 
 throttle = Throttle()
@@ -231,25 +244,71 @@ def extract_latest_user_text(messages: list[ChatMessage]) -> str:
     raise HTTPException(status_code=400, detail="No user text message found.")
 
 
-def split_text(text: str, max_encoded: int = MAX_ENCODED_CHUNK) -> list[str]:
-    """Split on line boundaries so each chunk's URL-encoded size stays under the limit."""
-    chunks: list[str] = []
+def join_wrapped(text: str) -> str:
+    """Undo line wrapping in a speech bubble, so that a sentence is translated as a whole.
+
+    Blank lines, and breaks after the end of a sentence, are kept.
+    """
+    lines = [line.strip() for line in text.split("\n")]
+    joined = lines[0]
+    for previous, line in zip(lines, lines[1:]):
+        if previous and line and previous.rstrip(CLOSERS)[-1:] not in SENTENCE_END:
+            # Japanese needs no space between the two halves; Latin words do.
+            joined += (" " if previous[-1].isascii() and line[0].isascii() else "") + line
+        else:
+            joined += "\n" + line
+    return joined
+
+
+def split_line(line: str, max_encoded: int) -> list[str]:
+    """Cut an over-long line into pieces under the limit, after a sentence where possible."""
+    if len(quote(line, safe="")) <= max_encoded:
+        return [line]
+    step = max(1, max_encoded // 9)  # worst case: 9 encoded chars per CJK char
+    pieces: list[str] = []
+    current = ""
+    for sentence in SENTENCE.findall(line):
+        if current and len(quote(current + sentence, safe="")) > max_encoded:
+            pieces.append(current)
+            current = ""
+        current += sentence
+        while len(quote(current, safe="")) > max_encoded:  # one enormous sentence
+            pieces.append(current[:step])
+            current = current[step:]
+    if current:
+        pieces.append(current)
+    return pieces
+
+
+def split_text(text: str, max_encoded: int = MAX_ENCODED_CHUNK) -> list[tuple[str, str]]:
+    """Split so that each chunk's URL-encoded size stays under the limit.
+
+    Returns (separator, chunk) pairs; the separator goes before the chunk's translation.
+    """
+    chunks: list[tuple[str, str]] = []
     current: list[str] = []
     size = 0
+
+    def flush() -> None:
+        nonlocal size
+        if current:
+            chunks.append(("\n", "\n".join(current)))
+            current.clear()
+            size = 0
+
     for line in text.split("\n"):
-        pieces = [line]
-        if len(quote(line, safe="")) > max_encoded:
-            step = max(1, max_encoded // 9)  # worst case: 9 encoded chars per CJK char
-            pieces = [line[i : i + step] for i in range(0, len(line), step)]
-        for piece in pieces:
-            piece_size = len(quote(piece, safe="")) + 3  # +3 for the encoded "\n"
-            if current and size + piece_size > max_encoded:
-                chunks.append("\n".join(current))
-                current, size = [], 0
-            current.append(piece)
-            size += piece_size
-    if current:
-        chunks.append("\n".join(current))
+        pieces = split_line(line, max_encoded)
+        if len(pieces) > 1:  # the pieces of one line must not come back on separate lines
+            flush()
+            chunks.extend(("\n" if i == 0 else " ", piece) for i, piece in enumerate(pieces))
+            continue
+        line_size = len(quote(line, safe="")) + 3  # +3 for the encoded "\n"
+        if size + line_size > max_encoded:
+            flush()
+        current.append(line)
+        size += line_size
+    flush()
+    chunks[0] = ("", chunks[0][1])
     return chunks
 
 
@@ -275,12 +334,22 @@ async def dismiss_consent_if_present(page) -> None:
 
 # Takes a list of CSS selectors; returns the text of the first one that matches something.
 EXTRACT_JS = """(selectors) => {
+    // Google keeps the space between two sentences outside the matched elements.
+    const spaced = (a, b) => {
+        while (a.parentElement && !a.parentElement.contains(b)) a = a.parentElement;
+        for (let s = a.nextSibling; s && !s.contains(b); s = s.nextSibling)
+            if (s.nodeType === Node.TEXT_NODE && !s.textContent.trim()) return true;
+        return false;
+    };
     for (const sel of selectors) {
         let nodes;
         try { nodes = Array.from(document.querySelectorAll(sel)); } catch (e) { continue; }
         nodes = nodes.filter(n => !n.closest('textarea, input, [contenteditable="true"]'));
         nodes = nodes.filter(n => !nodes.some(o => o !== n && o.contains(n)));
-        const text = nodes.map(n => n.innerText).join('').trim();
+        const text = nodes.map((n, i) => {
+            const part = n.innerText;
+            return (i && !/^\\s/.test(part) && spaced(nodes[i - 1], n) ? ' ' : '') + part;
+        }).join('').trim();
         if (text) return text;
     }
     return '';
@@ -322,6 +391,27 @@ async def scrape_mobile_page(page, text: str) -> str:
     return (await page.evaluate(EXTRACT_JS, selectors)).strip()
 
 
+async def try_mobile_page(page, text: str, blocked: list) -> str:
+    """The fallback's translation, or "" if it has none.
+
+    Google can refuse this page while the main one still works, so a refusal here is
+    not treated as a rate limit. The page is left alone for a while instead.
+    """
+    if time.monotonic() < throttle.mobile_refused_until:
+        return ""
+    try:
+        result = await scrape_mobile_page(page, text)
+    except PlaywrightError:
+        if not (blocked or "/sorry/" in page.url):
+            raise
+        result = ""
+    if blocked or "/sorry/" in page.url:
+        throttle.mobile_refused_until = time.monotonic() + COOLDOWN_MAX
+        log.warning("Google refused the mobile page; not trying it for %.0f minutes.", COOLDOWN_MAX / 60)
+        return ""
+    return result
+
+
 async def translate_chunk(text: str) -> str:
     """One attempt at translating one chunk in a new page."""
     url = (
@@ -353,8 +443,7 @@ async def translate_chunk(text: str) -> str:
             return result
 
         log.warning("Main page selectors found nothing; trying the mobile page fallback.")
-        result = await scrape_mobile_page(page, text)
-        check_block()
+        result = await try_mobile_page(page, text, blocked)
         if result:
             return result
 
@@ -410,7 +499,12 @@ async def translate_with_retry(text: str, deadline: float) -> str:
 async def translate_in_browser(text: str, deadline: float | None = None) -> str:
     if deadline is None:
         deadline = time.monotonic() + MAX_WAIT
-    return "\n".join([await translate_with_retry(chunk, deadline) for chunk in split_text(text)])
+    translated = ""
+    for separator, chunk in split_text(text):
+        translated += separator
+        if chunk.strip():  # a blank line between two cut lines needs no page load
+            translated += await translate_with_retry(chunk, deadline)
+    return translated
 
 
 def parse_segments_payload(text: str) -> dict | None:
@@ -432,7 +526,7 @@ async def translate_segments(payload: dict) -> str:
     segments = payload["segments"]
     unique = list(dict.fromkeys(str(x["text"]) for x in segments if str(x["text"]).strip()))
     deadline = time.monotonic() + MAX_WAIT  # shared by the whole request
-    tasks = [asyncio.create_task(translate_in_browser(t, deadline)) for t in unique]
+    tasks = [asyncio.create_task(translate_in_browser(join_wrapped(t), deadline)) for t in unique]
     try:
         for done in asyncio.as_completed(tasks):
             try:
@@ -463,11 +557,16 @@ async def translate_segments(payload: dict) -> str:
 
 
 async def close_quietly(awaitable, timeout: float = 2.0) -> None:
-    """Close something without ever hanging or raising (Ctrl+C may already have killed it)."""
+    """Close something without hanging or raising (Ctrl+C may already have killed it).
+
+    Cancelling the caller still works.
+    """
     try:
         await asyncio.wait_for(awaitable, timeout)
     except BaseException as exc:  # noqa: BLE001 - shutdown must never fail or stall
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        if isinstance(exc, asyncio.CancelledError) and asyncio.current_task().cancelling():
             raise
         log.debug("Ignored error while closing: %r", exc)
 
