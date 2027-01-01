@@ -17,4 +17,4 @@ Run `.\run.bat --diagnose` and follow its output. Settings are environment varia
 
 ## Rate limits
 
-After heavy use Google may block your computer for a while. The server then pauses, retries by itself, and answers 429 with the time left if the wait is too long. Restarting is not needed. If it happens often, set `GT_MIN_INTERVAL` to 2 or more.
+After heavy use Google may block your computer for a while. The server sends a whole page's texts in one page load to stay under that limit. If Google still refuses, it restarts its browser (fresh cookies and cache) and tries once more; if that is refused too, it pauses, retries by itself, and answers 429 with the time left if the wait is too long. Restarting is not needed. A fresh browser does not help when Google blocks your internet address; only waiting does. If that happens often, set `GT_MIN_INTERVAL` to 10 or more.

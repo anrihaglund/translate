@@ -6,8 +6,8 @@ Base URL for clients: http://127.0.0.1:1337/v1      Model name: Google Translate
 
 Env vars (all optional):
   GT_HOST (127.0.0.1)   GT_PORT (1337)   GT_CONCURRENCY (2)   GT_DEBUG (0/1)
-  GT_MIN_INTERVAL (1.0)  seconds between page loads; raise it if Google keeps blocking you
-  GT_MAX_WAIT (90)       longest a request waits out a block before failing with 429
+  GT_MIN_INTERVAL (3.0)  seconds between page loads; raise it if Google keeps blocking you
+  GT_MAX_WAIT (480)      longest a request waits out a block before failing with 429
   GT_RESULT_SELECTOR    CSS selector for the translated text; tried BEFORE the built-in ones
   GT_MOBILE_SELECTOR    CSS selector for the fallback mobile page's result box
 """
@@ -34,8 +34,10 @@ HOST = os.getenv("GT_HOST", "127.0.0.1")
 PORT = int(os.getenv("GT_PORT", "1337"))
 MAX_CONCURRENCY = int(os.getenv("GT_CONCURRENCY", "2"))
 DEBUG = os.getenv("GT_DEBUG", "0") == "1"
-MIN_INTERVAL = float(os.getenv("GT_MIN_INTERVAL", "1.0"))
-MAX_WAIT = float(os.getenv("GT_MAX_WAIT", "90"))
+MIN_INTERVAL = float(os.getenv("GT_MIN_INTERVAL", "3.0"))
+# Under Koharu's 10 minute reply timeout, with room for the last page load.
+MAX_WAIT = float(os.getenv("GT_MAX_WAIT", "480"))
+RESET_DELAY = 5.0  # before trying again with a fresh browser
 
 COOLDOWN_FIRST = 60.0  # doubles on every repeated block ...
 COOLDOWN_MAX = 900.0  # ... up to this
@@ -122,13 +124,19 @@ class Blocked(HTTPException):
 
 
 class Throttle:
-    """Spaces out page loads, and pauses all of them after a block."""
+    """Spaces out page loads, and reacts to a block.
+
+    The first refusal gets a fresh browser and another try. If that is refused
+    too, all loading pauses, for longer each time.
+    """
 
     def __init__(self):
         self.lock = asyncio.Lock()
         self.next_start = 0.0
         self.blocked_until = 0.0
         self.strikes = 0
+        self.reset_at = 0.0  # when a fresh browser was last asked for
+        self.reset_tried = False  # ... and no page has succeeded since
         self.mobile_refused_until = 0.0  # the fallback page alone, see try_mobile_page()
 
     def remaining(self) -> float:
@@ -147,8 +155,15 @@ class Throttle:
                     return now
             await asyncio.sleep(min(start - now, 1.0))
 
-    def block(self) -> None:
-        if self.remaining():  # another request already reported this block
+    def block(self, started: float) -> None:
+        # Another request already reported this, or the page was from the old browser.
+        if self.remaining() or started < self.reset_at:
+            return
+        if not self.reset_tried:
+            self.reset_tried = True
+            self.reset_at = time.monotonic()
+            self.next_start = max(self.next_start, self.reset_at + RESET_DELAY)
+            log.warning("Google refused a page. Trying again with a fresh browser.")
             return
         cooldown = min(COOLDOWN_FIRST * 2**self.strikes, COOLDOWN_MAX)
         self.strikes += 1
@@ -157,8 +172,9 @@ class Throttle:
 
     def success(self, started: float) -> None:
         # A page that was already loading when the block began proves nothing.
-        if started >= self.blocked_until:
+        if started >= max(self.blocked_until, self.reset_at):
             self.strikes = 0
+            self.reset_tried = False
 
 
 class Browser:
@@ -171,6 +187,8 @@ class Browser:
         self.stale = False
 
     async def new_page(self):
+        while self.stale and self.active:  # let the old browser's pages finish first
+            await asyncio.sleep(0.1)
         async with self.lock:
             dead = self.browser is None or not self.browser.is_connected()
             worn = self.active == 0 and (self.stale or self.uses >= RECYCLE_AFTER)
@@ -222,8 +240,11 @@ cache: OrderedDict[str, str] = OrderedDict()
 def is_block(response) -> bool:
     url = urlsplit(response.url)
     host = url.hostname or ""
-    google = host == "google.com" or host.endswith(".google.com")
-    return google and (url.path.startswith("/sorry/") or response.status == 429)
+    if host != "google.com" and not host.endswith(".google.com"):
+        return False
+    # A page also calls other Google hosts (logging, ads). One of those saying
+    # "too many requests" does not stop translation.
+    return url.path.startswith("/sorry/") or (host == "translate.google.com" and response.status == 429)
 
 
 def extract_latest_user_text(messages: list[ChatMessage]) -> str:
@@ -419,6 +440,7 @@ async def translate_chunk(text: str) -> str:
         f"&text={quote(text, safe='')}&op=translate"
     )
     page = await chromium.new_page()
+    started = time.monotonic()
     blocked: list = []  # filled by any refused request, including background ones
 
     def watch(response) -> None:
@@ -427,8 +449,8 @@ async def translate_chunk(text: str) -> str:
 
     def check_block() -> None:
         if blocked or "/sorry/" in page.url:
-            throttle.block()
-            chromium.stale = True  # drop the cookies once nothing is using them
+            throttle.block(started)
+            chromium.stale = True  # restart it, which drops the cookies and cache
             raise Blocked(throttle.remaining())
 
     try:
@@ -461,6 +483,12 @@ async def translate_chunk(text: str) -> str:
         await chromium.release(page)
 
 
+def remember(text: str, result: str) -> None:
+    cache[text] = result
+    if len(cache) > CACHE_SIZE:
+        cache.popitem(last=False)
+
+
 async def translate_with_retry(text: str, deadline: float) -> str:
     if text in cache:
         cache.move_to_end(text)
@@ -484,9 +512,7 @@ async def translate_with_retry(text: str, deadline: float) -> str:
                 error = HTTPException(502, f"Browser error: {exc}")
             else:
                 throttle.success(started)
-                cache[text] = result
-                if len(cache) > CACHE_SIZE:
-                    cache.popitem(last=False)
+                remember(text, result)
                 return result
 
         failures += 1
@@ -521,36 +547,67 @@ def parse_segments_payload(text: str) -> dict | None:
     return None
 
 
-async def translate_segments(payload: dict) -> str:
-    """Translate each segment separately; reply as {"translations":[{"id":..,"text":..}]}."""
-    segments = payload["segments"]
-    unique = list(dict.fromkeys(str(x["text"]) for x in segments if str(x["text"]).strip()))
-    deadline = time.monotonic() + MAX_WAIT  # shared by the whole request
-    tasks = [asyncio.create_task(translate_in_browser(join_wrapped(t), deadline)) for t in unique]
+def batch_lines(lines: list[str], max_encoded: int = MAX_ENCODED_CHUNK) -> list[list[str]]:
+    """Group lines so that each group fits in one page load."""
+    batches: list[list[str]] = []
+    size = 0
+    for line in lines:
+        line_size = len(quote(line, safe="")) + 3  # +3 for the encoded "\n"
+        if not batches or size + line_size > max_encoded:
+            batches.append([])
+            size = 0
+        batches[-1].append(line)
+        size += line_size
+    return batches
+
+
+async def translate_lines(lines: list[str], deadline: float, done: dict, errors: list) -> None:
+    """Translate one-line texts with a single page load, adding them to done.
+
+    If the reply's lines don't match up with them, each is loaded on its own.
+    """
     try:
-        for done in asyncio.as_completed(tasks):
-            try:
-                await done
-            except Blocked:
-                raise  # fail loudly; finished segments are cached for the next try
-            except Exception:  # noqa: BLE001 - reported per segment below
-                pass
-    finally:
-        for task in tasks:
-            task.cancel()
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-    mapping: dict[str, str] = {}
-    errors = []
-    for src, res in zip(unique, results):
-        if isinstance(res, BaseException):
-            errors.append(res)
-            log.warning("Segment failed (%r): %s", src, res)
-        else:
-            mapping[src] = res
-    if unique and not mapping:
-        raise errors[0] if isinstance(errors[0], HTTPException) else HTTPException(502, str(errors[0]))
+        reply = await translate_in_browser("\n".join(lines), deadline)
+    except Blocked:
+        raise  # fail loudly; finished lines are cached for the next try
+    except HTTPException as exc:
+        log.warning("Translation failed for %r: %s", lines, exc.detail)
+        errors.append(exc)
+        return
+    results = [result.strip() for result in reply.split("\n")]
+    if len(lines) == 1:
+        results = [" ".join(filter(None, results))]
+    if len(results) != len(lines) or not all(results):
+        log.warning("Got %d lines back for %d; translating them one by one.", len(results), len(lines))
+        for line in lines:
+            await translate_lines([line], deadline, done, errors)
+        return
+    for line, result in zip(lines, results):
+        done[line] = result
+        remember(line, result)
+
+
+async def translate_segments(payload: dict) -> str:
+    """Translate a page's segments together; reply as {"translations":[{"id":..,"text":..}]}.
+
+    One page load for many segments is what keeps Google from rate limiting us.
+    """
+    segments = payload["segments"]
+    # Each segment becomes one line, so that the reply can be split up again.
+    lines = {
+        text: re.sub(r"\n+", " ", join_wrapped(text))
+        for text in (str(x["text"]) for x in segments)
+        if text.strip()
+    }
+    done = {line: cache[line] for line in lines.values() if line in cache}
+    errors: list[HTTPException] = []
+    deadline = time.monotonic() + MAX_WAIT  # shared by the whole request
+    for batch in batch_lines([x for x in dict.fromkeys(lines.values()) if x not in done]):
+        await translate_lines(batch, deadline, done, errors)
+    if errors and not done:
+        raise errors[0]
     translations = [
-        {"id": seg.get("id"), "text": mapping.get(str(seg["text"]), seg["text"])}
+        {"id": seg.get("id"), "text": done.get(lines.get(str(seg["text"])), seg["text"])}
         for seg in segments
     ]
     return json.dumps({"translations": translations}, ensure_ascii=False)
